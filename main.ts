@@ -262,10 +262,13 @@ class Puzzle {
 // each instance) so one hard puzzle can never starve the rest of the set;
 // the per-puzzle caps are sized by the puzzle so the whole set stays
 // well inside the 60 s wall budget.
-const budget = { nodes: 0, lineSolves: 0, maxNodes: 0, maxLineSolves: 0 };
+const budget = { nodes: 0, lineSolves: 0, maxNodes: 0, maxLineSolves: 0, maxDepth: 0, branchTotal: 0, branchN: 0 };
 function resetBudget(cells) {
   budget.nodes = 0;
   budget.lineSolves = 0;
+  budget.maxDepth = 0;
+  budget.branchTotal = 0;
+  budget.branchN = 0;
   // Medium puzzles get a generous exact-search budget; large puzzles
   // (where exact search cannot finish anyway) get a small one so the
   // remaining budget is spent on the local-search fallback instead.
@@ -276,8 +279,11 @@ function resetBudget(cells) {
     // Large puzzles: the search needs real room too. The old 1500-node
     // cap was never the binding limit (line solves ran out first), but
     // once BP stops eating the budget the node cap must not be the wall
-    // that stops a search that is making progress.
-    budget.maxNodes = 3000;
+    // that stops a search that is making progress. With dirty
+    // propagation and capped line enumeration each node is far
+    // cheaper now, so the node cap rises to match: the line-solve
+    // budget, not the node count, is what bounds the wall time.
+    budget.maxNodes = 8000;
     budget.maxLineSolves = 100000;
   }
 }
@@ -312,9 +318,18 @@ function pickCell(p) {
   return bestIdx;
 }
 
-function search(p, depth = 0) {
+function search(p, depth = 0, dirty = null) {
   budget.nodes++;
-  const status = p.propagate();
+  if (depth > budget.maxDepth) budget.maxDepth = depth;
+  // A child clone differs from its parent only in the branched line
+  // (or the single branched cell), and the parent grid was already at
+  // a propagation fixed point, so only the lines touching a changed
+  // cell can force anything new. Re-solving every line at every node
+  // (~130 line solves a node on a 60-70 puzzle) was the largest
+  // single cost in the search; dirty propagation re-solves only
+  // what can change. The root call passes no dirty set and still
+  // propagates the whole grid.
+  const status = dirty ? p.propagate(dirty.rows, dirty.cols) : p.propagate();
   budget.lineSolves += p.lineSolves;
   p.lineSolves = 0;
   if (status === 'solved') return p;
@@ -361,7 +376,18 @@ function search(p, depth = 0) {
     if (countUnknown(p) > 400) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const attemptStart = p.grid.slice();
-        const bp = bpDecimate(p, 0.995, 100);
+        // The 0.999 threshold (raised from 0.995): at 0.995 the
+        // confident tail still held wrong cells often enough to
+        // poison whole BP attempts — the per-round probe could not
+        // always tell a batch with one wrong cell from a good one,
+        // and the probe after the attempt then threw the whole
+        // attempt away. 0.999 fixes fewer cells a round but each
+        // one is far safer, and the cheaper DFS now handles the
+        // larger core that is left. (A two-tier variant — second
+        // attempt at 0.995 with small batches — was tried and
+        // reverted: it poisoned G3 i008, which the 0.999 version
+        // solves, so both attempts stay at 0.999.)
+        const bp = bpDecimate(p, 0.999);
         if (bp !== null) return bp;
         budget.lineSolves += p.lineSolves;
         p.lineSolves = 0;
@@ -407,12 +433,28 @@ function search(p, depth = 0) {
     const { isRow, index, placements } = branch;
     for (const placement of placements) {
       const child = p.clone();
+      let dirty;
       if (isRow) {
-        for (let c = 0; c < p.width; c++) child.grid[index * p.width + c] = placement[c];
+        // Only the columns holding a cell this placement newly
+        // fixes can force anything; the branched row itself is
+        // fully fixed by the placement and needs no re-solving.
+        const dc = new Uint8Array(p.width);
+        const dr = new Uint8Array(p.height);
+        for (let c = 0; c < p.width; c++) {
+          if (p.grid[index * p.width + c] === UNKNOWN) dc[c] = 1;
+          child.grid[index * p.width + c] = placement[c];
+        }
+        dirty = { rows: dr, cols: dc };
       } else {
-        for (let r = 0; r < p.height; r++) child.grid[r * p.width + index] = placement[r];
+        const dr = new Uint8Array(p.height);
+        const dc = new Uint8Array(p.width);
+        for (let r = 0; r < p.height; r++) {
+          if (p.grid[r * p.width + index] === UNKNOWN) dr[r] = 1;
+          child.grid[r * p.width + index] = placement[r];
+        }
+        dirty = { rows: dr, cols: dc };
       }
-      const found = search(child, depth + 1);
+      const found = search(child, depth + 1, dirty);
       if (found !== null) return found;
       if (!budgetLeft()) return null;
     }
@@ -429,7 +471,11 @@ function search(p, depth = 0) {
   for (const value of order) {
     const child = p.clone();
     child.grid[idx] = value;
-    const found = search(child, depth + 1);
+    const dr = new Uint8Array(p.height);
+    const dc = new Uint8Array(p.width);
+    dr[(idx / p.width) | 0] = 1;
+    dc[idx % p.width] = 1;
+    const found = search(child, depth + 1, { rows: dr, cols: dc });
     if (found !== null) return found;
     if (!budgetLeft()) return null;
   }
@@ -533,15 +579,18 @@ function pickLineBranch(p) {
   }
   order.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]));
   let best = null;
-  // Two passes: first only lines with at most 20 unknown cells
-  // (the ones that can plausibly have few placements); a second
-  // pass over the rest only runs when the first found nothing.
-  // Enumerating a wide-open line is almost always wasted work.
-  for (let pass = 0; pass < 2 && best === null; pass++) {
-    for (const [u, isRowFlag, index] of order) {
-      if (best !== null && best.count <= 3) break;
-      if (pass === 0 && u > 20) continue;
-      if (pass === 1 && u <= 20) continue;
+  // Enumerate only the 24 cheapest lines (fewest unknown cells):
+  // on loose large puzzles enumerating all ~130 lines at every DFS
+  // node was the other largest cost in the search, and the line
+  // with the fewest placements is almost always among the cheapest
+  // lines — few unknowns bound the placement count from above.
+  // The scan still stops early on a line with <= 3 placements.
+  const ENUM_CAP = 24;
+  let enumerated = 0;
+  for (const [u, isRowFlag, index] of order) {
+    if (best !== null && best.count <= 3) break;
+    if (enumerated >= ENUM_CAP) break;
+    enumerated++;
       const isRow = isRowFlag === 1;
       const n = isRow ? W : H;
       const clue = isRow ? p.rows[index] : p.cols[index];
@@ -560,9 +609,10 @@ function pickLineBranch(p) {
       if (best === null || placements.length < best.count) {
         best = { isRow, index, count: placements.length, placements };
       }
-    }
   }
   if (best === null) return null;
+  budget.branchTotal += best.count;
+  budget.branchN++;
   // Order placements by agreement with the BP posterior first
   // (when BP ran and left one on the puzzle), majority agreement
   // second: the posterior already folds in every line's constraints,
@@ -869,7 +919,7 @@ function lineMarginals(known, clue, priors) {
 // BP decimation on a stuck puzzle p (mutated in place). Returns p when
 // it solves the puzzle, or null when it stalls / contradicts (p keeps
 // whatever cells it fixed, so the caller can still search from there).
-function bpDecimate(p, thresh = 0.995, batchSize = 100) {
+function bpDecimate(p, thresh = 0.999) {
   const { width: W, height: H } = p;
   const N = W * H;
   // 6 sweeps per round: the messages must be well converged before
@@ -949,39 +999,69 @@ function bpDecimate(p, thresh = 0.995, batchSize = 100) {
     // nothing reaches the threshold, BP stalls and the search
     // takes over from an honest grid.
     cands.sort((a, b) => b[0] - a[0]);
-    const batch = cands.slice(0, batchSize);
+    // Commit the confident cells in small chunks, most confident
+    // first, each chunk verified by propagation alone: a chunk that
+    // contradicts is rolled back on its own and the round keeps the
+    // chunks that already committed, instead of losing the whole
+    // batch to one bad cell. Fixing up to 300 cells a round — the
+    // old batch of 100 re-ran 6 BP sweeps per 100 cells, so most
+    // of the BP budget went to re-converging the same messages.
+    // Each round's batch is still probe-verified before the next
+    // round (see below): skipping that check poisoned grids.
+    const CHUNK = 50;
+    const MAXBATCH = 300;
+    const batch = cands.slice(0, MAXBATCH);
     if (DEBUG) {
       process.stderr.write(`bp round ${round}: unknown=${countUnknown(p)} confident=${cands.length} fixing=${batch.length}\n`);
     }
     if (batch.length === 0) return null;
     const saved = p.grid.slice();
-    for (const [, idx, v] of batch) p.grid[idx] = v;
-    const st = p.propagate();
-    budget.lineSolves += p.lineSolves;
-    p.lineSolves = 0;
-    if (st === 'solved') return p;
-    if (st === 'contradiction') {
-      // Roll back and retry with only the 40 most confident cells.
-      p.grid.set(saved);
-      for (const [, idx, v] of cands.slice(0, 40)) p.grid[idx] = v;
-      const st2 = p.propagate();
+    let committed = 0;
+    let solved = null;
+    for (let start = 0; start < batch.length; start += CHUNK) {
+      const chunk = batch.slice(start, start + CHUNK);
+      const chunkSaved = p.grid.slice();
+      const dr = new Uint8Array(H);
+      const dc = new Uint8Array(W);
+      for (const [, idx, v] of chunk) {
+        p.grid[idx] = v;
+        dr[(idx / W) | 0] = 1;
+        dc[idx % W] = 1;
+      }
+      const st = p.propagate(dr, dc);
       budget.lineSolves += p.lineSolves;
       p.lineSolves = 0;
-      if (st2 === 'solved') return p;
-      if (st2 === 'contradiction') {
-        p.grid.set(saved);
-        p.propagate();
+      if (st === 'solved') { solved = p; break; }
+      if (st === 'contradiction') {
+        p.grid.set(chunkSaved);
+        p.propagate(dr, dc);
         budget.lineSolves += p.lineSolves;
         p.lineSolves = 0;
-        return null;
+        break;
       }
+      committed += chunk.length;
     }
-    // Verify this batch before committing to it: a batch can be jointly
-    // inconsistent even when every cell looks confident, and probing
-    // exposes that cheaply. The cap is 2500 — a smaller cap let a
-    // bad batch slip through in testing (the probe stopped early and
-    // reported nothing wrong, and the poisoned grid only showed up
-    // in the probe after BP, losing all of BP's progress).
+    if (solved !== null) return solved;
+    if (committed === 0) {
+      // Even the most confident chunk contradicted: the posterior
+      // is misleading here; keep the grid as it was and let the
+      // search take over from an honest grid.
+      p.grid.set(saved);
+      p.propagate();
+      budget.lineSolves += p.lineSolves;
+      p.lineSolves = 0;
+      return null;
+    }
+    // Verify the committed batch before moving on: a batch can be
+    // jointly inconsistent even when every cell looks confident,
+    // and probing exposes that cheaply. On contradiction the whole
+    // batch rolls back — earlier rounds' progress is kept. (An
+    // earlier version skipped this check to save budget and paid
+    // for it: wrong-but-consistent batches poisoned the grid and
+    // the probe after the attempt threw away the whole attempt.
+    // A cap of 1500 proved too weak — a poisoned batch slipped
+    // past it and was only caught by the stronger probe after the
+    // attempt — so the cap is 2500, as in the round-1 code.)
     const v = probeRoot(p, 2500);
     if (v === null) {
       p.grid.set(saved);
@@ -1002,7 +1082,7 @@ function solvePuzzle(width, height, rows, cols) {
   const found = search(p);
   if (DEBUG) {
     process.stderr.write(
-      `puzzle ${width}x${height} nodes=${budget.nodes} lineSolves=${budget.lineSolves} solved=${found !== null}\n`,
+      `puzzle ${width}x${height} nodes=${budget.nodes} lineSolves=${budget.lineSolves} solved=${found !== null} maxDepth=${budget.maxDepth} avgBranch=${(budget.branchTotal / Math.max(1, budget.branchN)).toFixed(1)}\n`,
     );
   }
   const grid = found !== null ? found.grid : p.grid;
