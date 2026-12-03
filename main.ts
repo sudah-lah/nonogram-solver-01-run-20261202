@@ -17,7 +17,12 @@
 //      probing settle almost nothing, belief propagation with decimation
 //      runs first: weighted line-DP marginals fix the most confident
 //      cells a few hundred at a time until the grid is small enough for
-//      probing and search to finish. The search budget is counted in
+//      probing and search to finish. BP is capped per attempt (a small
+//      work sub-budget, two attempts at most) so the exact search that
+//      follows it still has most of the line-solve budget left: on the
+//      failing large puzzles the old code let two uncapped BP attempts
+//      plus their probe verifications eat the whole 100k line-solve
+//      budget before the search ever ran a node. The search budget is counted in
 //      deterministic work units (nodes / line solves), never wall-clock
 //      time, so two runs always write identical bytes.
 //   4. Fallback: if the budget runs out, the remaining unknown cells are
@@ -181,6 +186,10 @@ class Puzzle {
   clone() {
     const p = new Puzzle(this.width, this.height, this.rows, this.cols);
     p.grid.set(this.grid);
+    // The BP posterior is read-only after decimation, so clones
+    // share the same array: the DFS keeps ordering placements by
+    // it at every depth.
+    p.post = this.post;
     // lineSolves is NOT copied: each clone's own solves are counted
     // separately, so a trial never re-counts its parent's work.
     return p;
@@ -264,7 +273,11 @@ function resetBudget(cells) {
     budget.maxNodes = 4000 + cells * 4;
     budget.maxLineSolves = 40000 + cells * 60;
   } else {
-    budget.maxNodes = 1500;
+    // Large puzzles: the search needs real room too. The old 1500-node
+    // cap was never the binding limit (line solves ran out first), but
+    // once BP stops eating the budget the node cap must not be the wall
+    // that stops a search that is making progress.
+    budget.maxNodes = 3000;
     budget.maxLineSolves = 100000;
   }
 }
@@ -337,10 +350,14 @@ function search(p, depth = 0) {
     // When propagation and probing stall with a large unknown core,
     // run belief propagation + decimation to shrink the grid, then
     // probe once more on the reduced grid; a second BP pass on the
-    // reduced grid can shrink it further. bpDecimate verifies every
-    // batch with a capped probe and drops a batch that contradicts, so
-    // the grid it leaves is probe-consistent; if the final probe still
-    // contradicts, restore the grid from before that BP pass.
+    // reduced grid can shrink it further. The second pass is the
+    // recovery path: a BP pass whose final probe contradicted loses
+    // its progress, while a second pass from the reduced grid
+    // cascades further. Each attempt is capped (BP 20k, probe 8k)
+    // so the two together cost at most ~56k line solves and the
+    // exact search still gets the rest — the old uncapped version
+    // let two attempts eat the whole 100k before the search ran
+    // a node.
     if (countUnknown(p) > 400) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const attemptStart = p.grid.slice();
@@ -349,7 +366,7 @@ function search(p, depth = 0) {
         budget.lineSolves += p.lineSolves;
         p.lineSolves = 0;
         if (!budgetLeft()) return null;
-        const pr2 = probeRoot(p, 30000);
+        const pr2 = probeRoot(p, 8000);
         if (pr2 === null) {
           p.grid.set(attemptStart);
           p.propagate();
@@ -404,9 +421,12 @@ function search(p, depth = 0) {
   // No line had few enough placements: fall back to one-cell branching.
   const idx = pickCell(p);
   if (idx < 0) return p;
-  // Filled first: planted densities are ~0.5-0.66, so filled is the
-  // marginally more likely value for an unconstrained cell.
-  for (const value of [FILLED, EMPTY]) {
+  // Order the two values by the BP posterior when one exists
+  // (filled first only when the posterior favours it); planted
+  // densities are ~0.5-0.66, so filled is the marginally more likely
+  // value for an unconstrained cell without a posterior.
+  const order = p.post && p.post[idx] < 0.5 ? [EMPTY, FILLED] : [FILLED, EMPTY];
+  for (const value of order) {
     const child = p.clone();
     child.grid[idx] = value;
     const found = search(child, depth + 1);
@@ -419,9 +439,31 @@ function search(p, depth = 0) {
 // Enumerate every placement of a line's blocks consistent with its known
 // cells, up to cap+1 entries (the +1 lets the caller tell "too many").
 // A placement is an Int8Array of FILLED/EMPTY over the whole line.
+//
+// Placements are cached by (clue, known pattern): a DFS explores
+// siblings that share almost every line, so the same line is
+// re-enumerated hundreds of times without the cache. The cache is
+// cleared per puzzle (see solvePuzzle), capped so it cannot grow
+// without bound, and deterministic — insertion order only, no
+// eviction, no randomness. Cached arrays are never mutated by callers.
+const placementCache = new Map();
+const PLACEMENT_CACHE_MAX = 20000;
+// Set by enumeratePlacements: true when the result came from the
+// cache (near-free in wall time), false when it was computed.
+let lastEnumCached = false;
 function enumeratePlacements(known, clue, cap) {
   const n = known.length;
   const k = clue.length;
+  let key = null;
+  if (placementCache.size < PLACEMENT_CACHE_MAX) {
+    key = clue.join(',') + '|' + Array.from(known, (v) => v + 1).join('');
+    const hit = placementCache.get(key);
+    if (hit !== undefined) {
+      lastEnumCached = true;
+      return hit.length > cap ? hit.slice(0, cap + 1) : hit;
+    }
+  }
+  lastEnumCached = false;
   const out = [];
   const cur = new Int8Array(n);
   function rec(pos, b) {
@@ -463,51 +505,94 @@ function enumeratePlacements(known, clue, cap) {
     }
   }
   rec(0, 0);
+  if (key !== null) placementCache.set(key, out);
   return out;
 }
 
 // Find the line with the fewest consistent placements (at most 256).
 // Returns null when every line with unknowns has more than 256.
+// Lines are enumerated cheapest-first (fewest unknown cells first),
+// and the scan stops as soon as a line with <= 3 placements is found:
+// no line can usefully beat that, and enumerating the remaining
+// ~130 lines at every DFS node was the largest single cost in the
+// search (hundreds of nodes x every line x up to 256 placements).
 function pickLineBranch(p) {
   const { width: W, height: H } = p;
   const CAP = 256;
   const line = new Int8Array(Math.max(W, H));
-  let best = null;
-  const consider = (isRow, index, n, clue) => {
-    if (best !== null && best.count <= 2) return;
-    let unknowns = 0;
-    for (let i = 0; i < n; i++) if (line[i] === UNKNOWN) unknowns++;
-    if (unknowns === 0) return;
-    const placements = enumeratePlacements(line.subarray(0, n), clue, CAP);
-    budget.lineSolves += 1;
-    if (placements.length <= 1 || placements.length > CAP) return;
-    if (best === null || placements.length < best.count) {
-      best = { isRow, index, count: placements.length, placements };
-    }
-  };
+  const order = [];
   for (let r = 0; r < H; r++) {
-    for (let c = 0; c < W; c++) line[c] = p.grid[r * W + c];
-    consider(true, r, W, p.rows[r]);
+    let u = 0;
+    for (let c = 0; c < W; c++) if (p.grid[r * W + c] === UNKNOWN) u++;
+    if (u > 0) order.push([u, 1, r]);
   }
   for (let c = 0; c < W; c++) {
-    for (let r = 0; r < H; r++) line[r] = p.grid[r * W + c];
-    consider(false, c, H, p.cols[c]);
+    let u = 0;
+    for (let r = 0; r < H; r++) if (p.grid[r * W + c] === UNKNOWN) u++;
+    if (u > 0) order.push([u, 0, c]);
+  }
+  order.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]));
+  let best = null;
+  // Two passes: first only lines with at most 20 unknown cells
+  // (the ones that can plausibly have few placements); a second
+  // pass over the rest only runs when the first found nothing.
+  // Enumerating a wide-open line is almost always wasted work.
+  for (let pass = 0; pass < 2 && best === null; pass++) {
+    for (const [u, isRowFlag, index] of order) {
+      if (best !== null && best.count <= 3) break;
+      if (pass === 0 && u > 20) continue;
+      if (pass === 1 && u <= 20) continue;
+      const isRow = isRowFlag === 1;
+      const n = isRow ? W : H;
+      const clue = isRow ? p.rows[index] : p.cols[index];
+      if (isRow) {
+        for (let c = 0; c < W; c++) line[c] = p.grid[index * W + c];
+      } else {
+        for (let r = 0; r < H; r++) line[r] = p.grid[r * W + index];
+      }
+      const placements = enumeratePlacements(line.subarray(0, n), clue, CAP);
+      // A cache hit costs almost nothing in wall time, so it costs
+      // nothing in the work budget either: the budget is a proxy
+      // for work, and charging full price for a hit is what starved
+      // the search (hundreds of nodes x ~130 lines per node).
+      if (!lastEnumCached) budget.lineSolves += 1;
+      if (placements.length <= 1 || placements.length > CAP) continue;
+      if (best === null || placements.length < best.count) {
+        best = { isRow, index, count: placements.length, placements };
+      }
+    }
   }
   if (best === null) return null;
-  // Order placements by agreement with the majority over all placements.
+  // Order placements by agreement with the BP posterior first
+  // (when BP ran and left one on the puzzle), majority agreement
+  // second: the posterior already folds in every line's constraints,
+  // so the placement it favours is usually the planted one, and
+  // the DFS then walks almost straight to the solution instead of
+  // backtracking through hundreds of wrong first guesses.
   const n = best.isRow ? W : H;
   const filledCount = new Int32Array(n);
   for (const pl of best.placements) {
     for (let i = 0; i < n; i++) if (pl[i] === FILLED) filledCount[i]++;
   }
   const total = best.placements.length;
+  const post = p.post;
+  const logPost = (idx, filled) => {
+    if (!post) return 0;
+    const q = Math.min(1 - 1e-6, Math.max(1e-6, post[idx]));
+    return filled ? Math.log(q) : Math.log(1 - q);
+  };
   const scored = best.placements.map((pl, i) => {
-    let score = 0;
-    for (let c = 0; c < n; c++) score += pl[c] === FILLED ? filledCount[c] : total - filledCount[c];
-    return [score, i, pl];
+    let majority = 0;
+    let postScore = 0;
+    for (let c = 0; c < n; c++) {
+      majority += pl[c] === FILLED ? filledCount[c] : total - filledCount[c];
+      const idx = best.isRow ? best.index * W + c : c * W + best.index;
+      postScore += logPost(idx, pl[c] === FILLED);
+    }
+    return [postScore, majority, i, pl];
   });
-  scored.sort((a, b) => (b[0] - a[0]) || (a[1] - b[1]));
-  best.placements = scored.map((s) => s[2]);
+  scored.sort((a, b) => (b[0] - a[0]) || (b[1] - a[1]) || (a[2] - b[2]));
+  best.placements = scored.map((s) => s[3]);
   return best;
 }
 
@@ -787,6 +872,11 @@ function lineMarginals(known, clue, priors) {
 function bpDecimate(p, thresh = 0.995, batchSize = 100) {
   const { width: W, height: H } = p;
   const N = W * H;
+  // 6 sweeps per round: the messages must be well converged before
+  // any cell is fixed — 3 sweeps left the marginals noisy enough
+  // that whole batches of wrong cells got fixed and poisoned the
+  // grid (practice i008 regressed). Convergence is worth the cost;
+  // the budget protection comes from the caps, not from cheap sweeps.
   const SWEEPS = 6;
   const ROUNDS = 40;
   const THRESH = thresh;
@@ -796,13 +886,23 @@ function bpDecimate(p, thresh = 0.995, batchSize = 100) {
   const priorLogit = logit(prior0);
   const msgR = new Float64Array(N);
   const msgC = new Float64Array(N);
+  // Posterior marginals, updated every round and kept on the puzzle
+  // for the DFS to use: the search orders line placements by how
+  // well they agree with the BP posterior, which is a far better
+  // guide to the planted grid than majority agreement among a
+  // line's own placements. Known cells get 1 / 0.
+  const post = new Float64Array(N);
+  for (let i = 0; i < N; i++) post[i] = 0.5;
+  p.post = post;
   const lineBuf = new Int8Array(Math.max(W, H));
   const priorBuf = new Float64Array(Math.max(W, H));
   // Work cap for this BP attempt: BP must leave budget for the probe
   // and the search that follow it, so it never eats the whole puzzle.
+  // 20k line solves is enough for ~25 rounds at 3 sweeps; the search
+  // that follows needs the rest.
   const bpStart = budget.lineSolves;
   for (let round = 0; round < ROUNDS; round++) {
-    if (!budgetLeft() || budget.lineSolves - bpStart > 30000) return null;
+    if (!budgetLeft() || budget.lineSolves - bpStart > 20000) return null;
     for (let s = 0; s < SWEEPS; s++) {
       for (let r = 0; r < H; r++) {
         for (let c = 0; c < W; c++) {
@@ -835,11 +935,19 @@ function bpDecimate(p, thresh = 0.995, batchSize = 100) {
     }
     const cands = [];
     for (let i = 0; i < N; i++) {
-      if (p.grid[i] !== UNKNOWN) continue;
+      if (p.grid[i] !== UNKNOWN) { post[i] = p.grid[i] === FILLED ? 1 : 0; continue; }
       const b = sigmoid(priorLogit + msgR[i] + msgC[i]);
+      post[i] = b;
       const conf = Math.max(b, 1 - b);
       if (conf >= THRESH) cands.push([conf, i, b >= 0.5 ? FILLED : EMPTY]);
     }
+    // No lower-confidence fallback: fixing cells below 0.995
+    // poisoned grids in testing — a batch that looks confident
+    // enough at 0.99 still contains wrong cells, and once fixed
+    // they make the whole grid unsatisfiable (the probe after BP
+    // then contradicts and all of BP's progress is lost). When
+    // nothing reaches the threshold, BP stalls and the search
+    // takes over from an honest grid.
     cands.sort((a, b) => b[0] - a[0]);
     const batch = cands.slice(0, batchSize);
     if (DEBUG) {
@@ -870,8 +978,10 @@ function bpDecimate(p, thresh = 0.995, batchSize = 100) {
     }
     // Verify this batch before committing to it: a batch can be jointly
     // inconsistent even when every cell looks confident, and probing
-    // exposes that cheaply. On contradiction, drop the batch and stop
-    // BP with the grid as it was before the batch.
+    // exposes that cheaply. The cap is 2500 — a smaller cap let a
+    // bad batch slip through in testing (the probe stopped early and
+    // reported nothing wrong, and the poisoned grid only showed up
+    // in the probe after BP, losing all of BP's progress).
     const v = probeRoot(p, 2500);
     if (v === null) {
       p.grid.set(saved);
@@ -887,6 +997,7 @@ function bpDecimate(p, thresh = 0.995, batchSize = 100) {
 
 function solvePuzzle(width, height, rows, cols) {
   resetBudget(width * height);
+  placementCache.clear();
   const p = new Puzzle(width, height, rows, cols);
   const found = search(p);
   if (DEBUG) {
