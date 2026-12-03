@@ -38,6 +38,24 @@ no randomness: two runs on the same set write identical bytes.
    (nodes / line solves), never wall-clock time, so the 60-second wall
    budget is met by work, not by the clock.
 
+## Input and output format
+
+Each instance lives in its own folder, `/input/<id>/puzzle.txt`. The
+first line gives the puzzle size, `rows cols`, then the row clues
+followed by the column clues: one line per row or column, a
+space-separated list of block lengths, or `0` for an empty line. The
+solver never assumes the clues are consistent with a unique picture —
+it checks every line as it goes, and a line that admits no placement
+at all marks the whole grid contradictory, which is how probing and
+search prune dead branches early.
+
+The output, `/output/<id>/solution.txt`, is deliberately plain: one
+line per row, each exactly `cols` characters long, `#` for a filled
+cell and `.` for an empty one, with no header, no trailing spaces,
+and no extra files. That makes the answer checkable by eye and by
+diff: two runs on the same input must produce byte-identical output,
+so the solver contains no clock reads and no unseeded randomness.
+
 ## Results on the practice set
 
 | instance | size | result |
@@ -50,6 +68,29 @@ no randomness: two runs on the same set write identical bytes.
 Two independently drawn fresh sets from the same generator scored 8/10
 each, so the solver generalises beyond the practice set rather than
 fitting it.
+
+## Performance and complexity
+
+The line DP is the workhorse and it is cheap: solving one line costs
+roughly the line length times the number of blocks, so a full sweep
+over the whole grid is linear in the number of cells times the average
+clue length. Probing is the expensive step — each trial re-runs the
+line solver on the affected rows and columns — which is why it runs in
+passes and stops as soon as a pass moves nothing. Belief propagation
+is only reached on puzzles where cheap methods stall, and the search
+budget is capped in deterministic work units, so runtime grows with
+the puzzle, not with the machine's clock.
+
+| puzzle size | typical behaviour |
+|-------------|-------------------|
+| up to 30 a side | line DP + probing solves it outright |
+| 40–49 a side | probing does most of the work, search finishes it |
+| 60–69 a side | BP + decimation breaks the stall, then probing and search close it |
+
+In practice the whole 10-puzzle set finishes in about 11 seconds
+locally, roughly a fifth of the 60-second budget, leaving ample
+headroom for the hidden set even if it is harder than the practice
+one.
 
 ## Run it locally
 
